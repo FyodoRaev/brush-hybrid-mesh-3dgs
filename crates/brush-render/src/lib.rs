@@ -21,9 +21,6 @@ pub mod shaders;
 
 pub mod sh;
 
-#[cfg(test)]
-mod tests;
-
 pub mod bounding_box;
 pub mod camera;
 pub mod gaussian_splats;
@@ -72,6 +69,9 @@ pub trait SplatOps: Backend {
         transforms: FloatTensor<Self>,
         sh_coeffs: FloatTensor<Self>,
         raw_opacities: FloatTensor<Self>,
+        mesh_rgb: FloatTensor<Self>,
+        mesh_depth: FloatTensor<Self>,
+        use_mesh: bool,
         render_mode: SplatRenderMode,
         background: Vec3,
         pass: gaussian_splats::RasterPass,

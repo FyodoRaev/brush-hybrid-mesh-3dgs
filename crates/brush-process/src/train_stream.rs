@@ -2,16 +2,16 @@ use crate::{
     Emitter,
     config::TrainStreamConfig,
     message::{ProcessMessage, TrainMessage},
-    slot::SlotSender,
     wait_for_device,
 };
 use anyhow::Context;
-use brush_dataset::{load_dataset, scene::Scene, scene_loader::SceneLoader};
-use brush_render::gaussian_splats::{SplatRenderMode, Splats};
-use brush_rerun::visualize_tools::VisualizeTools;
+use brush_dataset::{
+    load_dataset, mesh_support::load_mesh_support, scene::Scene, scene_loader::SceneLoader,
+};
+use brush_render::gaussian_splats::{MeshSupport, SplatRenderMode, Splats};
 use brush_train::{
     RandomSplatsConfig, create_random_splats,
-    eval::eval_stats,
+    eval::eval_stats_with_mesh,
     lod::{compute_pup_scores, decimate_to_count},
     msg::RefineStats,
     to_init_splats,
@@ -21,7 +21,7 @@ use brush_vfs::BrushVfs;
 use burn::module::AutodiffModule;
 use burn_cubecl::cubecl::Runtime;
 use burn_wgpu::{AutoCompiler, WgpuRuntime};
-use rand::SeedableRng;
+use rand::{SeedableRng, seq::SliceRandom};
 use std::{path::PathBuf, sync::Arc};
 
 #[allow(unused)]
@@ -35,11 +35,8 @@ pub(crate) async fn train_stream(
     vfs: Arc<BrushVfs>,
     train_stream_config: TrainStreamConfig,
     emitter: &Emitter,
-    slot: SlotSender<Splats>,
 ) -> anyhow::Result<()> {
     log::info!("Start of training stream");
-
-    let visualize = VisualizeTools::new(train_stream_config.rerun_config.rerun_enabled).await;
 
     emitter
         .emit(ProcessMessage::TrainMessage(TrainMessage::TrainConfig {
@@ -73,19 +70,14 @@ pub(crate) async fn train_stream(
             .await;
     }
 
-    let dataset = load_result.dataset;
-
-    log::info!("Log scene to rerun");
-    if let Err(error) = visualize.log_scene(
-        &dataset.train,
-        train_stream_config.rerun_config.rerun_max_img_size,
-    ) {
-        emitter.emit(ProcessMessage::Warning { error }).await;
-    }
-
-    let num_eval_views = dataset.eval.as_ref().map_or(0, |s| s.views.len());
-    if let Err(error) = visualize.send_default_blueprint(num_eval_views) {
-        emitter.emit(ProcessMessage::Warning { error }).await;
+    let mut dataset = load_result.dataset;
+    if let Some(count) = train_stream_config.load_config.eval_view_count {
+        let mut train_views = dataset.train.views.as_ref().clone();
+        train_views.shuffle(&mut rng);
+        let count = count.min(train_views.len());
+        let eval_views = train_views.split_off(train_views.len() - count);
+        dataset.train = Scene::new(train_views);
+        dataset.eval = Some(Scene::new(eval_views));
     }
 
     log::info!("Dataset loaded");
@@ -147,21 +139,7 @@ pub(crate) async fn train_stream(
     // If the metadata has an up axis prefer that, otherwise estimate the up direction.
     let up_axis = up_axis.or(Some(estimated_up));
 
-    // The trainer owns its working `splats` locally and publishes a
-    // clone to the `Slot` after every modification (train
-    // step, refine, LOD decimation).
     let mut splats: Splats = init_splats.clone();
-    slot.set(0, splats.clone());
-    emitter
-        .emit(ProcessMessage::SplatsUpdated {
-            up_axis,
-            frame: 0,
-            total_frames: 1,
-            num_splats: init_splats.num_splats(),
-            sh_degree: init_splats.sh_degree(),
-        })
-        .await;
-
     emitter.emit(ProcessMessage::DoneLoading).await;
 
     // Start with memory cleared out.
@@ -207,8 +185,6 @@ pub(crate) async fn train_stream(
     let export_path = base_path.join(&export_path_str);
     // Normalize path components
     let export_path: PathBuf = export_path.components().collect();
-    let sh_degree = init_splats.sh_degree();
-
     let training_steps = train_stream_config.train_config.total_train_iters;
     let lod_levels = train_stream_config.train_config.lod_levels;
     let lod_refine_steps = train_stream_config.train_config.lod_refine_steps;
@@ -263,7 +239,6 @@ pub(crate) async fn train_stream(
             log::info!("LOD {current_lod}/{lod_levels}: Computing sensitivity scores...");
             let scores = compute_pup_scores(splats.clone(), &dataset.train, &device).await;
             splats = decimate_to_count(splats, &scores, target_count).await;
-            slot.set(0, splats.clone());
 
             let after = splats.num_splats();
             log::info!("LOD {current_lod}/{lod_levels}: {before} -> {after} splats");
@@ -297,11 +272,11 @@ pub(crate) async fn train_stream(
             .await;
 
         // Lift splats onto the autodiff graph for this step, run training,
-        // then strip back to inner so the viewer slot sees plain splats.
+        // then strip back to the inner backend.
         // `step` immediately replaces `splats` with the returned value, so we
         // can move it here instead of cloning every iteration.
         let diff_splats = brush_render_bwd::burn_glue::lift_splats_to_autodiff(splats);
-        let (new_diff_splats, stats) = trainer.step(batch, diff_splats).await;
+        let (new_diff_splats, _stats) = trainer.step(batch, diff_splats).await;
         splats = new_diff_splats.valid();
 
         // Phase-local iteration for refine gating
@@ -317,7 +292,6 @@ pub(crate) async fn train_stream(
         };
         let phase_progress = (phase_iter as f32 / phase_total as f32).clamp(0.0, 1.0);
 
-        let refine_start = Instant::now();
         let refine = if phase_iter > 0
             && phase_iter.is_multiple_of(train_stream_config.train_config.refine_every)
             && phase_progress <= 0.95
@@ -335,9 +309,6 @@ pub(crate) async fn train_stream(
                 total_splats: splats.num_splats(),
             }
         };
-        slot.set(0, splats.clone());
-        let refine_dur = refine_start.elapsed();
-
         // We just finished iter 'iter', now starting iter + 1.
         let iter = iter + 1;
         let is_last_step = iter == train_stream_config.train_config.total_iters();
@@ -345,8 +316,7 @@ pub(crate) async fn train_stream(
         let step_dur = step_time.elapsed();
         train_duration += step_dur;
 
-        // Do evals. We skip this for LODs as it'd be confusing for rerun, but, could
-        // revisit this.
+        // Do evals only for the base level.
         if current_lod == 0
             && (iter % process_config.eval_every == 0 || iter == training_steps)
             && let Some(eval_scene) = eval_scene.as_mut()
@@ -359,12 +329,10 @@ pub(crate) async fn train_stream(
             let eval = run_eval(
                 &device,
                 emitter,
-                &visualize,
                 splats.clone(),
                 iter,
                 eval_scene,
                 save_path,
-                train_stream_config.rerun_config.rerun_max_img_size,
             )
             .await
             .with_context(|| format!("Failed evaluation at iteration {iter}"));
@@ -408,54 +376,6 @@ pub(crate) async fn train_stream(
             }
         }
 
-        // --- Rerun logging ---
-        {
-            let rerun_config = &train_stream_config.rerun_config;
-            visualize
-                .log_splat_stats(iter, refine.total_splats)
-                .unwrap();
-
-            if let Some(every) = rerun_config.rerun_log_splats_every
-                && (iter.is_multiple_of(every) || is_last_step)
-            {
-                visualize.log_splats(iter, splats.clone()).await.unwrap();
-            }
-
-            if iter.is_multiple_of(rerun_config.rerun_log_train_stats_every) || is_last_step {
-                visualize
-                    .log_train_stats(iter, &stats, step_dur)
-                    .await
-                    .unwrap();
-            }
-
-            // The memory query goes through the compute server and stalls
-            // behind all queued GPU work — keep it off the hot path unless
-            // rerun is actually recording, and then only on the stats cadence.
-            if rerun_config.rerun_enabled
-                && (iter.is_multiple_of(rerun_config.rerun_log_train_stats_every) || is_last_step)
-            {
-                visualize.log_memory(
-                    iter,
-                    &WgpuRuntime::<AutoCompiler>::client(wgpu_device).memory_usage()?,
-                )?;
-            }
-
-            if refine.num_added > 0 {
-                visualize
-                    .log_refine_stats(iter, &refine, refine_dur)
-                    .unwrap();
-            }
-
-            // Distribution stats need a GPU read-back, so sample them on a
-            // coarser cadence than the per-refine stats.
-            if iter.is_multiple_of(rerun_config.rerun_log_distribution_every) || is_last_step {
-                visualize
-                    .log_splat_distribution_stats(iter, splats.clone())
-                    .await
-                    .unwrap();
-            }
-        }
-
         if refine.num_added > 0 {
             emitter
                 .emit(ProcessMessage::TrainMessage(TrainMessage::RefineStep {
@@ -467,16 +387,6 @@ pub(crate) async fn train_stream(
 
         const UPDATE_EVERY: u32 = 5;
         if iter % UPDATE_EVERY == 0 || is_last_step {
-            emitter
-                .emit(ProcessMessage::SplatsUpdated {
-                    up_axis: None,
-                    frame: 0,
-                    total_frames: 1,
-                    num_splats: refine.total_splats,
-                    sh_degree,
-                })
-                .await;
-
             let lod_progress = if current_lod > 0 {
                 Some((current_lod, lod_levels))
             } else {
@@ -505,12 +415,10 @@ pub(crate) async fn train_stream(
 async fn run_eval(
     device: &burn::tensor::Device,
     emitter: &Emitter,
-    visualize: &VisualizeTools,
     splats: Splats,
     iter: u32,
     eval_scene: &Scene,
     save_path: Option<PathBuf>,
-    rerun_max_img_size: u32,
 ) -> Result<(), anyhow::Error> {
     if eval_scene.views.is_empty() {
         return Ok(());
@@ -525,12 +433,18 @@ async fn run_eval(
         brush_async::yield_now().await;
 
         let eval_img = view.image.load().await?;
-        let sample = eval_stats(
+        let (width, height) = (eval_img.width(), eval_img.height());
+        let (mesh_rgb, mesh_depth) = load_mesh_support(&view.image, (width, height)).await?;
+        let sample = eval_stats_with_mesh(
             splats.clone(),
             &view.camera,
             eval_img,
             view.image.alpha_mode(),
             device,
+            Some(MeshSupport {
+                rgb: burn::tensor::Tensor::from_data(mesh_rgb, device),
+                depth: burn::tensor::Tensor::from_data(mesh_depth, device),
+            }),
         )
         .await
         .context("Failed to run eval for sample.")?;
@@ -545,19 +459,18 @@ async fn run_eval(
             let path = path
                 .join(format!("eval_{iter}"))
                 .join(format!("{img_name}.png"));
-            sample.save_to_disk(&path).await?;
+            sample
+                .save_to_disk_with_splat_count(&path, splats.num_splats())
+                .await?;
         }
 
         #[cfg(target_family = "wasm")]
         let _ = save_path;
 
-        visualize
-            .log_eval_sample(iter, i as u32, sample, rerun_max_img_size)
-            .await?;
+        let _ = i;
     }
     psnr /= count as f32;
     ssim /= count as f32;
-    visualize.log_eval_stats(iter, psnr, ssim)?;
     emitter
         .emit(ProcessMessage::TrainMessage(TrainMessage::EvalResult {
             iter,

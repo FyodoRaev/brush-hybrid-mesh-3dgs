@@ -11,9 +11,9 @@ use crate::{
 };
 use brush_dataset::scene::SceneBatch;
 use brush_loss::{ImageLossConfig, image_loss};
-use brush_render::gaussian_splats::Splats;
+use brush_render::gaussian_splats::{MeshSupport, Splats};
 use brush_render::{AlphaMode, bounding_box::BoundingBox, sh::sh_coeffs_for_degree};
-use brush_render_bwd::render_splats;
+use brush_render_bwd::render_splats_with_mesh;
 use burn::{
     backend::wgpu::{AutoCompiler, WgpuDevice, WgpuRuntime},
     lr_scheduler::{
@@ -177,6 +177,8 @@ impl SplatTrainer {
         // `unwrap_wgpu_int`, expects a clean Wgpu tensor).
         let gt_packed: Tensor<2, Int> =
             Tensor::from_data(batch.img_packed, &device.clone().inner());
+        let mesh_rgb: Tensor<3> = Tensor::from_data(batch.mesh_rgb, &device.clone().inner());
+        let mesh_depth: Tensor<2> = Tensor::from_data(batch.mesh_depth, &device.clone().inner());
         let img_size = glam::uvec2(img_w as u32, img_h as u32);
         let base = &self.config.background_color;
         let base_bg = glam::Vec3::new(base[0], base[1], base[2]);
@@ -188,9 +190,18 @@ impl SplatTrainer {
             // The splats already carry their 3D-filter floor (set at refine);
             // the render path folds it in. Optimizer/refine work on raw params.
             let render_input = splats.clone();
-            let diff_out = render_splats(render_input, &camera, img_size, background)
-                .instrument(trace_span!("Forward"))
-                .await;
+            let diff_out = render_splats_with_mesh(
+                render_input,
+                &camera,
+                img_size,
+                background,
+                MeshSupport {
+                    rgb: mesh_rgb,
+                    depth: mesh_depth,
+                },
+            )
+            .instrument(trace_span!("Forward"))
+            .await;
 
             let pred_image = diff_out.img;
             let refine_weight_holder = diff_out.refine_weight_holder;

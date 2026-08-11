@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 
 use brush_vfs::DataSource;
-use glam::Vec3;
 
 use crate::config::TrainStreamConfig;
 
@@ -48,14 +47,6 @@ pub enum ProcessMessage {
         training: bool,
         /// The base directory path if available.
         base_path: Option<PathBuf>,
-    },
-    /// Notification that splats have been updated.
-    SplatsUpdated {
-        up_axis: Option<Vec3>,
-        frame: u32,
-        total_frames: u32,
-        num_splats: u32,
-        sh_degree: u32,
     },
     TrainMessage(TrainMessage),
     /// Some warning occurred during the process, but the process can continue.

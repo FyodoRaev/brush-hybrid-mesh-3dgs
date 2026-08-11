@@ -1,6 +1,4 @@
 #![recursion_limit = "256"]
-#![cfg(not(target_family = "wasm"))]
-
 use brush_async::Actor;
 use brush_process::DataSource;
 use brush_process::RunningProcess;
@@ -9,7 +7,7 @@ use brush_process::create_process;
 use brush_process::message::ProcessMessage;
 use brush_process::message::TrainMessage;
 
-use clap::{Error, Parser, builder::ArgPredicate, error::ErrorKind};
+use clap::Parser;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use indicatif_log_bridge::LogWrapper;
 use std::time::Duration;
@@ -27,40 +25,25 @@ use tracing::trace_span;
 pub struct Cli {
     /// Source to load from (path or URL).
     #[arg(value_name = "PATH_OR_URL")]
-    pub source: Option<DataSource>,
-
-    #[arg(
-        long,
-        default_value = "true",
-        default_value_if("source", ArgPredicate::IsPresent, "false"),
-        help = "Spawn a viewer to visualize the training"
-    )]
-    pub with_viewer: bool,
+    pub source: DataSource,
 
     #[clap(flatten)]
     pub train_stream: TrainStreamConfig,
 }
 
 impl Cli {
-    pub fn validate(self) -> Result<Self, Error> {
-        if !self.with_viewer && self.source.is_none() {
-            return Err(Error::raw(
-                ErrorKind::MissingRequiredArgument,
-                "When --with-viewer is false, --source must be provided",
-            ));
-        }
+    pub fn validate(self) -> Result<Self, anyhow::Error> {
         Ok(self)
     }
 }
 
-/// Build the training process described by `args`, or `None` if no source was
-/// given. Shared by the standalone CLI binary and brush-app's headless path.
-pub fn build_process(args: &Cli) -> Option<RunningProcess> {
-    let source = args.source.clone()?;
+/// Build the training process described by `args`.
+pub fn build_process(args: &Cli) -> RunningProcess {
+    let source = args.source.clone();
     let cli_config = args.train_stream.clone();
-    Some(create_process(source, async move |init| {
+    create_process(source, async move |init| {
         Some(brush_process::args_file::merge_configs(&init, &cli_config))
-    }))
+    })
 }
 
 /// Initialize the backend, then drive `process` to completion on the CLI UI.
@@ -209,7 +192,6 @@ pub async fn run_cli_ui(
                 }
                 main_spinner.set_message(format!("Loading {name}..."));
             }
-            ProcessMessage::SplatsUpdated { .. } => {}
             ProcessMessage::TrainMessage(train) => match train {
                 TrainMessage::TrainConfig { .. } => {}
                 TrainMessage::Dataset { dataset } => {

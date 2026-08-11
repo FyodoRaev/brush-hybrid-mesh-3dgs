@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod load_image;
+pub mod mesh_support;
 pub mod scene;
 pub mod scene_loader;
 

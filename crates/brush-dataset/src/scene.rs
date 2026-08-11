@@ -137,6 +137,10 @@ pub struct SceneBatch {
     pub has_alpha: bool,
     pub alpha_mode: AlphaMode,
     pub camera: Camera,
+    /// `[H, W, 3]` mesh RGB in `[0, 1]`.
+    pub mesh_rgb: TensorData,
+    /// `[H, W]` camera-space mesh depth.
+    pub mesh_depth: TensorData,
 }
 
 impl SceneBatch {

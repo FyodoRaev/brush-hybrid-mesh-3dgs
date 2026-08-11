@@ -42,6 +42,9 @@ impl SplatOps for MainBackendBase {
         transforms: FloatTensor<Self>,
         sh_coeffs: FloatTensor<Self>,
         raw_opacities: FloatTensor<Self>,
+        mesh_rgb: FloatTensor<Self>,
+        mesh_depth: FloatTensor<Self>,
+        use_mesh: bool,
         render_mode: SplatRenderMode,
         background: Vec3,
         pass: RasterPass,
@@ -56,6 +59,8 @@ impl SplatOps for MainBackendBase {
         let transforms = into_contiguous(transforms);
         let sh_coeffs = into_contiguous(sh_coeffs);
         let raw_opacities = into_contiguous(raw_opacities);
+        let mesh_rgb = into_contiguous(mesh_rgb);
+        let mesh_depth = into_contiguous(mesh_depth);
 
         DimCheck::new()
             .check_dims("transforms", &transforms, &["D".into(), 10.into()])
@@ -283,6 +288,8 @@ impl SplatOps for MainBackendBase {
                 compact_gid_from_isect.clone().into_tensor_arg(),
                 tile_offsets.clone().into_tensor_arg(),
                 projected_splats.clone().into_tensor_arg(),
+                mesh_rgb.into_tensor_arg(),
+                mesh_depth.into_tensor_arg(),
                 out_packed_arg.into_tensor_arg(),
                 out_f32_arg.into_tensor_arg(),
                 global_from_compact_gid.clone().into_tensor_arg(),
@@ -290,6 +297,7 @@ impl SplatOps for MainBackendBase {
                 uniforms,
                 bwd_info,
                 smooth_cutoff,
+                use_mesh,
             );
         });
         RenderOutput {

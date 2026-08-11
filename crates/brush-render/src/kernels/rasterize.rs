@@ -16,8 +16,8 @@ use burn_cubecl::cubecl::cube;
 use burn_cubecl::cubecl::prelude::*;
 
 use super::helpers::{
-    ALPHA_CUTOFF_MID, PROJECTED_LANES, PROJECTED_LANES_USIZE, TILE_SIZE, TILE_WIDTH,
-    alpha_cutoff_weight, calc_sigma, map_1d_to_2d,
+    ALPHA_CUTOFF_MID, HYBRID_BETA, PROJECTED_LANES, PROJECTED_LANES_USIZE, TILE_SIZE, TILE_WIDTH,
+    alpha_cutoff_weight, calc_sigma, is_finite_f32, map_1d_to_2d, sigmoid,
 };
 use super::types::{RasterizeUniforms, Sym2};
 
@@ -27,6 +27,8 @@ pub fn rasterize_kernel(
     compact_gid_from_isect: &Tensor<u32>,
     tile_offsets: &mut Tensor<u32>,
     projected: &Tensor<f32>,
+    mesh_rgb: &Tensor<f32>,
+    mesh_depth: &Tensor<f32>,
     out_img_packed: &mut Tensor<u32>,
     out_img_f32: &mut Tensor<f32>,
     global_from_compact_gid: &Tensor<u32>,
@@ -34,6 +36,7 @@ pub fn rasterize_kernel(
     u: RasterizeUniforms,
     #[comptime] bwd_info: bool,
     #[comptime] smooth_cutoff: bool,
+    #[comptime] use_mesh: bool,
 ) {
     let global_id = ABSOLUTE_POS as u32;
     let (pix_x, pix_y) = map_1d_to_2d(global_id, u.tile_bw);
@@ -44,6 +47,13 @@ pub fn rasterize_kernel(
     let tile_loc_y = pix_y / TILE_WIDTH;
     let tile_id = tile_loc_x + tile_loc_y * u.tile_bw;
     let inside = pix_x < u.img_w && pix_y < u.img_h;
+    let safe_pix_id = select(inside, pix_id, 0u32);
+    let mesh_z = if comptime![use_mesh] {
+        mesh_depth[safe_pix_id as usize]
+    } else {
+        f32::cast_from(0.0f32)
+    };
+    let mesh_valid = comptime![use_mesh] && inside && is_finite_f32(mesh_z);
 
     // Workgroup-shared splat batch + bookkeeping. The bwd-only `load_gid`
     // gets a comptime-tiny size when `bwd_info=false` so we don't pay
@@ -125,7 +135,13 @@ pub fn rasterize_kernel(
             };
             let color_a = local_batch[dst_base + 5];
             let sigma = calc_sigma(pixel_coord_x, pixel_coord_y, conic, xy_x, xy_y);
-            let alpha = min(0.999f32, color_a * f32::exp(-sigma));
+            let base_alpha = min(0.999f32, color_a * f32::exp(-sigma));
+            let depth_gate = if mesh_valid {
+                sigmoid(HYBRID_BETA * (mesh_z - local_batch[dst_base + 9] + 0.05f32))
+            } else {
+                1.0f32
+            };
+            let alpha = base_alpha * depth_gate;
 
             let w_cut = if comptime![smooth_cutoff] {
                 alpha_cutoff_weight(alpha)
@@ -138,10 +154,10 @@ pub fn rasterize_kernel(
                 if next_t <= 1.0e-4f32 {
                     done = true;
                 } else {
-                    if comptime![bwd_info] {
+                    let vis = alpha_eff * t_acc;
+                    if comptime![bwd_info] && vis >= ALPHA_CUTOFF_MID {
                         visible[load_gid[t as usize] as usize] = 1.0f32;
                     }
-                    let vis = alpha_eff * t_acc;
                     pix_r += max(local_batch[dst_base + 6], 0.0f32) * vis;
                     pix_g += max(local_batch[dst_base + 7], 0.0f32) * vis;
                     pix_b += max(local_batch[dst_base + 8], 0.0f32) * vis;
@@ -158,9 +174,18 @@ pub fn rasterize_kernel(
     }
 
     if inside {
-        let final_r = pix_r + t_acc * u.bg_r;
-        let final_g = pix_g + t_acc * u.bg_g;
-        let final_b = pix_b + t_acc * u.bg_b;
+        let mut background_r = u.bg_r;
+        let mut background_g = u.bg_g;
+        let mut background_b = u.bg_b;
+        if mesh_valid {
+            let mesh_base = (pix_id * 3u32) as usize;
+            background_r = mesh_rgb[mesh_base];
+            background_g = mesh_rgb[mesh_base + 1];
+            background_b = mesh_rgb[mesh_base + 2];
+        }
+        let final_r = pix_r + t_acc * background_r;
+        let final_g = pix_g + t_acc * background_g;
+        let final_b = pix_b + t_acc * background_b;
         let final_a = 1.0f32 - t_acc;
         if comptime![bwd_info] {
             let base = (pix_id * 4u32) as usize;

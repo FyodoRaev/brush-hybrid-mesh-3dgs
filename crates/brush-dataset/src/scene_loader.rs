@@ -6,6 +6,7 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::{
     config::LoadDatasetConfig,
+    mesh_support::load_mesh_support,
     scene::{Scene, SceneBatch, sample_to_packed_data, view_to_sample_image},
 };
 
@@ -41,10 +42,10 @@ impl BatchCache {
         }
         // Track exact bytes: rounding to whole MB let sub-MB images slip in
         // for free and bypass the budget entirely.
-        let size_bytes: u64 = batch
-            .img_packed
-            .as_bytes()
-            .len()
+        let size_bytes: u64 = [&batch.img_packed, &batch.mesh_rgb, &batch.mesh_depth]
+            .into_iter()
+            .map(|data| data.as_bytes().len())
+            .sum::<usize>()
             .try_into()
             .expect("shouldn't exceed ~18 Exabytes...");
         if self.used_bytes + size_bytes < self.budget_bytes {
@@ -143,11 +144,18 @@ async fn run_loader(
                 .expect("Scene loader failed to load an image");
             let sample = view_to_sample_image(raw, view.image.alpha_mode());
             let (img_packed, has_alpha) = sample_to_packed_data(sample);
+            let height = img_packed.shape[0] as u32;
+            let width = img_packed.shape[1] as u32;
+            let (mesh_rgb, mesh_depth) = load_mesh_support(&view.image, (width, height))
+                .await
+                .expect("Scene loader failed to load mesh support");
             let batch = Arc::new(SceneBatch {
                 img_packed,
                 has_alpha,
                 alpha_mode: view.image.alpha_mode(),
                 camera: view.camera,
+                mesh_rgb,
+                mesh_depth,
             });
             cache.lock().await.insert(index, batch.clone());
             batch

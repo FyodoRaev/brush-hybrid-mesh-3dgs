@@ -45,7 +45,7 @@ pub struct TrainConfig {
     pub lr_rotation: f64,
 
     /// Max nr. of splats. This is only an upper bound, the actual final number of splats is NOT determined by this.
-    #[arg(long, help_heading = "Refine options", default_value = "10000000")]
+    #[arg(long, help_heading = "Refine options", default_value = "1000000")]
     pub max_splats: u32,
 
     /// Frequency of 'refinement' where gaussians are replaced and densified. This should

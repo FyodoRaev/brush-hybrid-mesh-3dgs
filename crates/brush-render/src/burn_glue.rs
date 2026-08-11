@@ -218,6 +218,9 @@ impl SplatOps for Fusion<MainBackendBase> {
         transforms: FloatTensor<Self>,
         sh_coeffs: FloatTensor<Self>,
         raw_opacities: FloatTensor<Self>,
+        mesh_rgb: FloatTensor<Self>,
+        mesh_depth: FloatTensor<Self>,
+        use_mesh: bool,
         render_mode: SplatRenderMode,
         background: Vec3,
         pass: crate::gaussian_splats::RasterPass,
@@ -235,6 +238,12 @@ impl SplatOps for Fusion<MainBackendBase> {
         let base_raw_opac = client
             .clone()
             .resolve_tensor_float::<MainBackendBase>(raw_opacities);
+        let base_mesh_rgb = client
+            .clone()
+            .resolve_tensor_float::<MainBackendBase>(mesh_rgb);
+        let base_mesh_depth = client
+            .clone()
+            .resolve_tensor_float::<MainBackendBase>(mesh_depth);
 
         // Run the full pipeline on MainBackendBase.
         let out = MainBackendBase::render(
@@ -243,6 +252,9 @@ impl SplatOps for Fusion<MainBackendBase> {
             base_transforms,
             base_sh_coeffs,
             base_raw_opac,
+            base_mesh_rgb,
+            base_mesh_depth,
+            use_mesh,
             render_mode,
             background,
             pass,

@@ -184,6 +184,10 @@ impl LoadImage {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    pub(crate) fn vfs(&self) -> &BrushVfs {
+        &self.vfs
+    }
 }
 
 /// Decode `bytes`, hinting `jpeg-decoder`'s IDCT scaler to land at or just

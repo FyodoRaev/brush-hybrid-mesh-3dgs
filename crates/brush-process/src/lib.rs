@@ -1,27 +1,23 @@
 pub mod args_file;
 pub mod config;
 pub mod message;
-pub mod slot;
 pub mod train_stream;
 
 pub use brush_vfs::DataSource;
 
 use burn_wgpu::{
-    AutoCompiler, RuntimeOptions, WgpuDevice,
+    RuntimeOptions, WgpuDevice,
     graphics::{AutoGraphicsApi, GraphicsApi},
 };
 use wgpu::{Adapter, Device, Queue};
 
 use std::future::Future;
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 
 use anyhow::Error;
 use async_fn_stream::{TryStreamEmitter, try_fn_stream};
-use brush_render::gaussian_splats::{SplatRenderMode, Splats};
 use brush_vfs::SendNotWasm;
-use burn_cubecl::cubecl::Runtime;
-use burn_wgpu::WgpuRuntime;
-use tokio_stream::{Stream, StreamExt};
+use tokio_stream::Stream;
 
 fn burn_options() -> RuntimeOptions {
     RuntimeOptions {
@@ -56,7 +52,6 @@ pub fn burn_init_device(adapter: Adapter, device: Device, queue: Queue) -> WgpuD
 
 use crate::{
     message::ProcessMessage,
-    slot::{Slot, SlotSender},
     train_stream::train_stream,
 };
 
@@ -65,7 +60,6 @@ impl<T> ProcessStream for T where T: Stream<Item = Result<ProcessMessage, Error>
 
 pub struct RunningProcess {
     pub stream: Pin<Box<dyn ProcessStream>>,
-    pub splat_view: Slot<Splats>,
 }
 
 /// Convenience alias for the emitter `try_fn_stream` hands us inside
@@ -101,16 +95,13 @@ pub fn create_process<
     source: DataSource,
     config_fn: Fun,
 ) -> RunningProcess {
-    let (splat_tx, splat_view) = crate::slot::channel();
-
     let stream =
         try_fn_stream(
-            |emitter| async move { run_process(source, config_fn, &emitter, splat_tx).await },
+            |emitter| async move { run_process(source, config_fn, &emitter).await },
         );
 
     RunningProcess {
         stream: Box::pin(stream),
-        splat_view,
     }
 }
 
@@ -121,7 +112,6 @@ async fn run_process<
     source: DataSource,
     config_fn: Fun,
     emitter: &Emitter,
-    splat_view: SlotSender<Splats>,
 ) -> Result<(), Error> {
     log::info!("Starting process with source {source:?}");
     emitter.emit(ProcessMessage::NewProcess).await;
@@ -133,15 +123,7 @@ async fn run_process<
         return Err(anyhow::anyhow!("No files found."));
     }
 
-    let ply_count = vfs.files_with_extension("ply").count();
-
-    log::info!(
-        "Mounted VFS with {} files. (plys: {})",
-        vfs.file_count(),
-        ply_count
-    );
-
-    let is_training = vfs_counts != ply_count;
+    log::info!("Mounted VFS with {} files.", vfs.file_count());
 
     // Emit source info - just the display name
     let paths: Vec<_> = vfs.file_paths().collect();
@@ -149,7 +131,7 @@ async fn run_process<
         base_path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or(if is_training { "dataset" } else { "file" })
+            .unwrap_or("dataset")
             .to_owned()
     } else if paths.len() == 1 {
         paths[0]
@@ -170,72 +152,17 @@ async fn run_process<
         .emit(ProcessMessage::StartLoading {
             name: source_name,
             source,
-            training: is_training,
+            training: true,
             base_path,
         })
         .await;
 
-    if !is_training {
-        let wgpu_device = wait_for_device().await;
-        let device: burn::tensor::Device = wgpu_device.clone().into();
-        let mut paths: Vec<_> = vfs.file_paths().collect();
-        alphanumeric_sort::sort_path_slice(&mut paths);
-        let client = WgpuRuntime::<AutoCompiler>::client(wgpu_device);
-        let total_frames = paths.len() as u32;
-
-        for (frame, path) in paths.iter().enumerate() {
-            log::info!("Loading single ply file");
-
-            let mut splat_stream = pin!(brush_serde::stream_splat_from_ply(
-                vfs.reader_at_path(path).await?,
-                None,
-                true,
-            ));
-
-            while let Some(message) = splat_stream.next().await {
-                let message = message?;
-
-                let mode = message.meta.render_mode.unwrap_or(SplatRenderMode::Default);
-                let splats = message.data.into_splats(&device, mode);
-
-                // As loading concatenates splats each time, memory usage tends to accumulate a lot
-                // over time. Clear out memory after each step to prevent this buildup.
-                client.memory_cleanup();
-
-                // For the first frame of a new file, clear existing frames
-                if frame == 0 {
-                    splat_view.clear();
-                }
-
-                // Capture stats before moving splats
-                let num_splats = splats.num_splats();
-                let sh_degree = splats.sh_degree();
-                splat_view.set(frame, splats);
-
-                emitter
-                    .emit(ProcessMessage::SplatsUpdated {
-                        up_axis: message.meta.up_axis,
-                        frame: frame as u32,
-                        total_frames,
-                        num_splats,
-                        sh_degree,
-                    })
-                    .await;
-            }
-        }
-
-        emitter.emit(ProcessMessage::DoneLoading).await;
-    } else {
-        // Pass initial config (from args.txt or defaults) to the callback.
-        // Returning `None` from `config_fn` aborts cleanly without
-        // surfacing as an error.
-        let base_config = initial_config.unwrap_or_default();
-        let Some(config) = config_fn(base_config).await else {
-            log::info!("config_fn returned None — aborting before training");
-            return Ok(());
-        };
-        train_stream(vfs, config, emitter, splat_view).await?;
+    let base_config = initial_config.unwrap_or_default();
+    let Some(config) = config_fn(base_config).await else {
+        log::info!("config_fn returned None — aborting before training");
+        return Ok(());
     };
+    train_stream(vfs, config, emitter).await?;
 
     Ok(())
 }

@@ -54,6 +54,12 @@ pub enum TextureMode {
     Float,
 }
 
+#[derive(Clone, Debug)]
+pub struct MeshSupport {
+    pub rgb: Tensor<3>,
+    pub depth: Tensor<2>,
+}
+
 /// Gaussian splat parameters.
 ///
 /// `transforms` stores means(3) + rotations(4) + log scales(3) = 10 floats per splat
@@ -370,6 +376,27 @@ pub async fn render_splats(
     splat_scale: Option<f32>,
     texture_mode: TextureMode,
 ) -> (Tensor<3>, RenderAux) {
+    render_splats_with_mesh(
+        splats,
+        camera,
+        img_size,
+        background,
+        splat_scale,
+        texture_mode,
+        None,
+    )
+    .await
+}
+
+pub async fn render_splats_with_mesh(
+    splats: Splats,
+    camera: &Camera,
+    img_size: glam::UVec2,
+    background: Vec3,
+    splat_scale: Option<f32>,
+    texture_mode: TextureMode,
+    mesh: Option<MeshSupport>,
+) -> (Tensor<3>, RenderAux) {
     splats.clone().validate_values().await;
 
     let sh_coeffs = splats.sh_coeffs.into_value();
@@ -411,12 +438,24 @@ pub async fn render_splats(
     // Route through the `#[backend_extension]`-generated `Dispatch` impl: it
     // unwraps these dispatch primitives to the Wgpu backend, runs the render,
     // and re-wraps the `RenderOutput` via its `ExtensionType` derive.
+    let device = transforms.device();
+    let (mesh_rgb, mesh_depth, use_mesh) = match mesh {
+        Some(mesh) => (mesh.rgb, mesh.depth, true),
+        None => (
+            Tensor::<3>::zeros([1, 1, 3], &device),
+            Tensor::<2>::zeros([1, 1], &device),
+            false,
+        ),
+    };
     let output = <Dispatch as SplatOps>::render(
         camera,
         img_size,
         transforms.into_dispatch(),
         sh_coeffs.into_dispatch(),
         raw_opacities.into_dispatch(),
+        mesh_rgb.into_dispatch(),
+        mesh_depth.into_dispatch(),
+        use_mesh,
         render_mode,
         background,
         pass,

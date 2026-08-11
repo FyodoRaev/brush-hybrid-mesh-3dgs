@@ -6,8 +6,6 @@ use serde::{Deserialize, Serialize};
 /// wasm since the whole heap is bounded by browser limits.
 #[cfg(not(target_family = "wasm"))]
 const DEFAULT_MAX_SCENE_BATCH_CACHE_SIZE: &str = "6GiB";
-#[cfg(target_family = "wasm")]
-const DEFAULT_MAX_SCENE_BATCH_CACHE_SIZE: &str = "2GiB";
 
 #[derive(Clone, Debug, Args, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -34,6 +32,9 @@ pub struct LoadDatasetConfig {
     /// Create an eval dataset by selecting every nth image
     #[arg(long, help_heading = "Dataset Options")]
     pub eval_split_every: Option<usize>,
+    /// Randomly reserve this many views for evaluation.
+    #[arg(long, help_heading = "Dataset Options")]
+    pub eval_view_count: Option<usize>,
     /// Load only every nth frame
     #[arg(long, help_heading = "Dataset Options")]
     pub subsample_frames: Option<u32>,

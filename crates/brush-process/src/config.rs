@@ -62,9 +62,6 @@ pub struct TrainStreamConfig {
     #[clap(flatten)]
     #[serde(flatten)]
     pub process_config: ProcessConfig,
-    #[clap(flatten)]
-    #[serde(flatten)]
-    pub rerun_config: brush_rerun::RerunConfig,
 }
 
 impl Default for TrainStreamConfig {

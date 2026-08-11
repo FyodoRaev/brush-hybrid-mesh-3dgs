@@ -17,8 +17,8 @@ use burn_cubecl::cubecl::cube;
 use burn_cubecl::cubecl::prelude::*;
 
 use brush_render::kernels::helpers::{
-    ALPHA_CUTOFF_MID, TILE_SIZE, TILE_WIDTH, alpha_cutoff_weight, alpha_cutoff_weight_deriv,
-    read_projected_splat,
+    ALPHA_CUTOFF_MID, HYBRID_BETA, TILE_SIZE, TILE_WIDTH, alpha_cutoff_weight,
+    alpha_cutoff_weight_deriv, is_finite_f32, read_projected_splat, sigmoid,
 };
 use brush_render::kernels::types::{RasterizeUniforms, Splat, Sym2};
 
@@ -38,6 +38,7 @@ pub struct SplatGrad {
     pub rgb_g: f32,
     pub rgb_b: f32,
     pub alpha: f32,
+    pub depth: f32,
     pub refine: f32,
 }
 
@@ -53,6 +54,7 @@ fn zero_grad() -> SplatGrad {
         rgb_g: 0.0f32,
         rgb_b: 0.0f32,
         alpha: 0.0f32,
+        depth: 0.0f32,
         refine: 0.0f32,
     }
 }
@@ -104,9 +106,12 @@ pub fn rasterize_backwards_kernel<A: AtomicAddF32>(
     projected: &Tensor<f32>,
     output: &Tensor<f32>,
     v_output: &Tensor<f32>,
+    mesh_rgb: &Tensor<f32>,
+    mesh_depth: &Tensor<f32>,
     v_splats: &mut Tensor<Atomic<A::Storage>>,
     u: RasterizeUniforms,
     #[comptime] smooth_cutoff: bool,
+    #[comptime] use_mesh: bool,
 ) {
     let (tile_id, tile_origin_x, tile_origin_y) = tile_origin(u.tile_bw);
     // Only `pix_state` lives in shared memory — it gets read-modify-
@@ -116,7 +121,16 @@ pub fn rasterize_backwards_kernel<A: AtomicAddF32>(
     // them inline in the inner loop. Smaller shared footprint → more
     // workgroup occupancy on Apple.
     let mut pix_state = Shared::new_slice((TILE_SIZE * 4u32) as usize);
-    load_pixel_state(output, u, tile_origin_x, tile_origin_y, &mut pix_state);
+    load_pixel_state(
+        output,
+        mesh_rgb,
+        mesh_depth,
+        u,
+        tile_origin_x,
+        tile_origin_y,
+        &mut pix_state,
+        use_mesh,
+    );
     let (range_lo, range_hi) = load_range(tile_offsets, tile_id);
     let num_splats_in_tile = range_hi - range_lo;
     let rounds = (num_splats_in_tile + SPLAT_BATCH - 1u32) / SPLAT_BATCH;
@@ -140,11 +154,14 @@ pub fn rasterize_backwards_kernel<A: AtomicAddF32>(
             &mut pix_state,
             output,
             v_output,
+            mesh_rgb,
+            mesh_depth,
             u,
             smooth_cutoff,
+            use_mesh,
         );
         if splat_active {
-            let base = (compact_gid * 10u32) as usize;
+            let base = (compact_gid * 11u32) as usize;
             A::add(&v_splats[base], grad.xy_x);
             A::add(&v_splats[base + 1], grad.xy_y);
             A::add(&v_splats[base + 2], grad.conic_x);
@@ -154,7 +171,8 @@ pub fn rasterize_backwards_kernel<A: AtomicAddF32>(
             A::add(&v_splats[base + 6], grad.rgb_g);
             A::add(&v_splats[base + 7], grad.rgb_b);
             A::add(&v_splats[base + 8], grad.alpha);
-            A::add(&v_splats[base + 9], grad.refine);
+            A::add(&v_splats[base + 9], grad.depth);
+            A::add(&v_splats[base + 10], grad.refine);
         }
         batch_idx += 1u32;
     }
@@ -190,10 +208,13 @@ fn load_range(tile_offsets: &Tensor<u32>, tile_id: u32) -> (u32, u32) {
 #[cube]
 fn load_pixel_state(
     output: &Tensor<f32>,
+    mesh_rgb: &Tensor<f32>,
+    mesh_depth: &Tensor<f32>,
     u: RasterizeUniforms,
     tile_origin_x: u32,
     tile_origin_y: u32,
     pix_state: &mut Shared<[f32]>,
+    #[comptime] use_mesh: bool,
 ) {
     let pixels_per_load = (TILE_SIZE + SPLAT_BATCH - 1u32) / SPLAT_BATCH;
     let mut p = 0u32;
@@ -212,9 +233,24 @@ fn load_pixel_state(
                 let final_b = output[base + 2];
                 let final_a = output[base + 3];
                 let t_final = 1.0f32 - final_a;
-                pix_state[s] = final_r - t_final * u.bg_r;
-                pix_state[s + 1] = final_g - t_final * u.bg_g;
-                pix_state[s + 2] = final_b - t_final * u.bg_b;
+                let mesh_z = if comptime![use_mesh] {
+                    mesh_depth[pix_id as usize]
+                } else {
+                    f32::cast_from(0.0f32)
+                };
+                let mesh_valid = comptime![use_mesh] && is_finite_f32(mesh_z);
+                let mut bg_r = u.bg_r;
+                let mut bg_g = u.bg_g;
+                let mut bg_b = u.bg_b;
+                if mesh_valid {
+                    let mesh_base = (pix_id * 3u32) as usize;
+                    bg_r = mesh_rgb[mesh_base];
+                    bg_g = mesh_rgb[mesh_base + 1];
+                    bg_b = mesh_rgb[mesh_base + 2];
+                }
+                pix_state[s] = final_r - t_final * bg_r;
+                pix_state[s + 1] = final_g - t_final * bg_g;
+                pix_state[s + 2] = final_b - t_final * bg_b;
                 pix_state[s + 3] = 1.0f32;
             } else {
                 pix_state[s] = 0.0f32;
@@ -259,8 +295,11 @@ fn accumulate_grads_for_batch(
     pix_state: &mut Shared<[f32]>,
     output: &Tensor<f32>,
     v_output: &Tensor<f32>,
+    mesh_rgb: &Tensor<f32>,
+    mesh_depth: &Tensor<f32>,
     u: RasterizeUniforms,
     #[comptime] smooth_cutoff: bool,
+    #[comptime] use_mesh: bool,
 ) -> SplatGrad {
     let conic = Sym2 {
         c00: splat.conic_x,
@@ -298,8 +337,20 @@ fn accumulate_grads_for_batch(
                 let sigma =
                     0.5f32 * (conic.c00 * dx * dx + conic.c11 * dy * dy) + conic.c01 * dx * dy;
                 let gaussian = f32::exp(-sigma);
-                let alpha = min(0.999f32, splat.color_a * gaussian);
-
+                let base_alpha = min(0.999f32, splat.color_a * gaussian);
+                let pix_id = pix_x + pix_y * u.img_w;
+                let mesh_z = if comptime![use_mesh] {
+                    mesh_depth[pix_id as usize]
+                } else {
+                    f32::cast_from(0.0f32)
+                };
+                let mesh_valid = comptime![use_mesh] && is_finite_f32(mesh_z);
+                let depth_gate = if mesh_valid {
+                    sigmoid(HYBRID_BETA * (mesh_z - splat.depth + 0.05f32))
+                } else {
+                    1.0f32
+                };
+                let alpha = base_alpha * depth_gate;
                 let w_cut = if comptime![smooth_cutoff] {
                     alpha_cutoff_weight(alpha)
                 } else {
@@ -319,7 +370,6 @@ fn accumulate_grads_for_batch(
                         // not-fully-transparent path. Trades a few global
                         // loads for ~5 KiB of shared memory back, which
                         // recovers an Apple-GPU occupancy slot.
-                        let pix_id = pix_x + pix_y * u.img_w;
                         let pix_base = (pix_id * 4u32) as usize;
                         let v_o_x = v_output[pix_base];
                         let v_o_y = v_output[pix_base + 1];
@@ -327,8 +377,16 @@ fn accumulate_grads_for_batch(
                         let v_a = v_output[pix_base + 3];
                         let final_a = output[pix_base + 3];
                         let t_final = 1.0f32 - final_a;
-                        let v_o_w =
-                            (v_a - (u.bg_r * v_o_x + u.bg_g * v_o_y + u.bg_b * v_o_z)) * t_final;
+                        let mut bg_r = u.bg_r;
+                        let mut bg_g = u.bg_g;
+                        let mut bg_b = u.bg_b;
+                        if mesh_valid {
+                            let mesh_base = (pix_id * 3u32) as usize;
+                            bg_r = mesh_rgb[mesh_base];
+                            bg_g = mesh_rgb[mesh_base + 1];
+                            bg_b = mesh_rgb[mesh_base + 2];
+                        }
+                        let v_o_w = (v_a - (bg_r * v_o_x + bg_g * v_o_y + bg_b * v_o_z)) * t_final;
                         // Gate the rgb VJP on the original (pre-clamp) sign:
                         // negative raw values clamp to zero and contribute
                         // no gradient.
@@ -352,8 +410,14 @@ fn accumulate_grads_for_batch(
                         } else {
                             0.0f32 * alpha
                         };
-                        let v_alpha = v_alpha_eff * (w_cut + alpha * dw_dalpha);
-                        let v_sigma = -alpha * v_alpha;
+                        let v_alpha = v_alpha_eff * depth_gate * (w_cut + alpha * dw_dalpha);
+                        if mesh_valid {
+                            grad.depth += v_alpha_eff
+                                * (w_cut + alpha * dw_dalpha)
+                                * base_alpha
+                                * (-HYBRID_BETA * depth_gate * (1.0f32 - depth_gate));
+                        }
+                        let v_sigma = -base_alpha * v_alpha;
                         let vxy_x = v_sigma * (conic.c00 * dx + conic.c01 * dy);
                         let vxy_y = v_sigma * (conic.c01 * dx + conic.c11 * dy);
 

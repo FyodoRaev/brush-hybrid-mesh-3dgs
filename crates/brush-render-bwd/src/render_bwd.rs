@@ -24,6 +24,9 @@ impl SplatBwdOps for MainBackendBase {
         projected_splats: FloatTensor<Self>,
         compact_gid_from_isect: IntTensor<Self>,
         tile_offsets: IntTensor<Self>,
+        mesh_rgb: FloatTensor<Self>,
+        mesh_depth: FloatTensor<Self>,
+        use_mesh: bool,
         background: Vec3,
         img_size: glam::UVec2,
         v_output: FloatTensor<Self>,
@@ -36,8 +39,8 @@ impl SplatBwdOps for MainBackendBase {
         let num_visible = projected_splats.shape()[0].max(1);
         let client = projected_splats.client.clone();
 
-        // Sparse [num_visible, 10] indexed by compact_gid.
-        let v_combined = Self::float_zeros([num_visible, 10].into(), &device, FloatDType::F32);
+        // Sparse [num_visible, 11] indexed by compact_gid.
+        let v_combined = Self::float_zeros([num_visible, 11].into(), &device, FloatDType::F32);
 
         let tile_bounds = uvec2(
             img_size
@@ -78,9 +81,12 @@ impl SplatBwdOps for MainBackendBase {
                     projected_splats.into_tensor_arg(),
                     out_img.into_tensor_arg(),
                     v_output.into_tensor_arg(),
+                    mesh_rgb.clone().into_tensor_arg(),
+                    mesh_depth.clone().into_tensor_arg(),
                     v_combined.clone().into_tensor_arg(),
                     uniforms,
                     smooth_cutoff,
+                    use_mesh,
                 );
             } else {
                 rasterize_backwards_kernel::launch::<CasAtomicAdd, WgpuRuntime>(
@@ -92,9 +98,12 @@ impl SplatBwdOps for MainBackendBase {
                     projected_splats.into_tensor_arg(),
                     out_img.into_tensor_arg(),
                     v_output.into_tensor_arg(),
+                    mesh_rgb.into_tensor_arg(),
+                    mesh_depth.into_tensor_arg(),
                     v_combined.clone().into_tensor_arg(),
                     uniforms,
                     smooth_cutoff,
+                    use_mesh,
                 );
             }
         });

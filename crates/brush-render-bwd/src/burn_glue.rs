@@ -7,7 +7,7 @@ use brush_render::burn_glue::{
 use brush_render::{
     SplatOps,
     camera::Camera,
-    gaussian_splats::{SplatRenderMode, Splats, fold_min_scale},
+    gaussian_splats::{MeshSupport, SplatRenderMode, Splats, fold_min_scale},
     sh::sh_coeffs_for_degree,
     shaders::helpers::ProjectUniforms,
 };
@@ -35,9 +35,9 @@ use glam::Vec3;
 
 /// Intermediate gradients from the rasterize backward pass.
 ///
-/// Sparse buffer of shape `[num_visible, 10]`, indexed by `compact_gid`.
-/// Slots 0..8 are projected splat gradients, slot 8 is the raw opacity
-/// gradient, slot 9 is the refinement weight.
+/// Sparse buffer of shape `[num_visible, 11]`, indexed by `compact_gid`.
+/// Slots 0..8 are the original projected splat gradients, slot 9 is depth,
+/// and slot 10 is the refinement weight.
 #[derive(Debug, Clone)]
 pub struct RasterizeGrads<B: Backend> {
     pub v_combined: FloatTensor<B>,
@@ -55,13 +55,16 @@ pub struct SplatGrads<B: Backend> {
 /// Backward pass trait mirroring [`SplatOps`].
 pub trait SplatBwdOps: SplatOps {
     /// Backward pass for rasterization.
-    /// Returns sparse `v_combined` [`num_visible`, 10] indexed by `compact_gid`.
+    /// Returns sparse `v_combined` [`num_visible`, 11] indexed by `compact_gid`.
     #[allow(clippy::too_many_arguments)]
     fn rasterize_bwd(
         out_img: FloatTensor<Self>,
         projected_splats: FloatTensor<Self>,
         compact_gid_from_isect: IntTensor<Self>,
         tile_offsets: IntTensor<Self>,
+        mesh_rgb: FloatTensor<Self>,
+        mesh_depth: FloatTensor<Self>,
+        use_mesh: bool,
         background: Vec3,
         img_size: glam::UVec2,
         v_output: FloatTensor<Self>,
@@ -69,7 +72,7 @@ pub trait SplatBwdOps: SplatOps {
     ) -> RasterizeGrads<Self>;
 
     /// Backward pass for projection.
-    /// Reads sparse `v_combined` [`num_visible`, 9], writes dense outputs (scatter in kernel).
+    /// Reads sparse `v_combined` [`num_visible`, 11], writes dense outputs (scatter in kernel).
     /// `sh_coeffs` is the original (input) SH coefficient tensor — needed
     /// so the kernel can backprop `v_color` through the SH basis to the
     /// view direction and then to the mean.
@@ -99,6 +102,9 @@ struct GaussianBackwardState<B: Backend> {
     out_img: FloatTensor<B>,
     compact_gid_from_isect: IntTensor<B>,
     tile_offsets: IntTensor<B>,
+    mesh_rgb: FloatTensor<B>,
+    mesh_depth: FloatTensor<B>,
+    use_mesh: bool,
 
     render_mode: SplatRenderMode,
     pass: brush_render::gaussian_splats::RasterPass,
@@ -140,6 +146,9 @@ impl<B: Backend + SplatBwdOps> Backward<B, NUM_BWD_ARGS> for RenderBackwards {
             state.projected_splats,
             state.compact_gid_from_isect,
             state.tile_offsets,
+            state.mesh_rgb,
+            state.mesh_depth,
+            state.use_mesh,
             state.background,
             state.img_size,
             v_output,
@@ -220,12 +229,31 @@ pub async fn render_splats(
     img_size: glam::UVec2,
     background: Vec3,
 ) -> SplatOutputDiff {
-    render_splats_with_pass(
+    render_splats_with_pass_mesh(
         splats,
         camera,
         img_size,
         background,
         brush_render::gaussian_splats::RasterPass::Backward,
+        None,
+    )
+    .await
+}
+
+pub async fn render_splats_with_mesh(
+    splats: Splats,
+    camera: &Camera,
+    img_size: glam::UVec2,
+    background: Vec3,
+    mesh: MeshSupport,
+) -> SplatOutputDiff {
+    render_splats_with_pass_mesh(
+        splats,
+        camera,
+        img_size,
+        background,
+        brush_render::gaussian_splats::RasterPass::Backward,
+        Some(mesh),
     )
     .await
 }
@@ -240,6 +268,17 @@ pub async fn render_splats_with_pass(
     img_size: glam::UVec2,
     background: Vec3,
     pass: brush_render::gaussian_splats::RasterPass,
+) -> SplatOutputDiff {
+    render_splats_with_pass_mesh(splats, camera, img_size, background, pass, None).await
+}
+
+async fn render_splats_with_pass_mesh(
+    splats: Splats,
+    camera: &Camera,
+    img_size: glam::UVec2,
+    background: Vec3,
+    pass: brush_render::gaussian_splats::RasterPass,
+    mesh: Option<MeshSupport>,
 ) -> SplatOutputDiff {
     splats.clone().validate_values().await;
 
@@ -287,6 +326,33 @@ pub async fn render_splats_with_pass(
     let transforms_inner: FloatTensor<MainBackend> = transforms_ad.primitive.clone();
     let sh_inner: FloatTensor<MainBackend> = sh_coeffs_ad.primitive;
     let raw_opac_inner: FloatTensor<MainBackend> = raw_opac_ad.primitive.clone();
+    let (mesh_rgb_inner, mesh_depth_inner, use_mesh) = match mesh {
+        Some(mesh) => {
+            assert_eq!(
+                mesh.rgb.dims(),
+                [img_size.y as usize, img_size.x as usize, 3]
+            );
+            assert_eq!(
+                mesh.depth.dims(),
+                [img_size.y as usize, img_size.x as usize]
+            );
+            (
+                unwrap_ad_wgpu_float(lift_to_autodiff(mesh.rgb)).primitive,
+                unwrap_ad_wgpu_float(lift_to_autodiff(mesh.depth)).primitive,
+                true,
+            )
+        }
+        None => {
+            let inner = device.clone().inner();
+            (
+                unwrap_ad_wgpu_float(lift_to_autodiff(Tensor::<3>::zeros([1, 1, 3], &inner)))
+                    .primitive,
+                unwrap_ad_wgpu_float(lift_to_autodiff(Tensor::<2>::zeros([1, 1], &inner)))
+                    .primitive,
+                false,
+            )
+        }
+    };
 
     assert!(
         pass.bwd_info(),
@@ -298,6 +364,9 @@ pub async fn render_splats_with_pass(
         transforms_inner.clone(),
         sh_inner.clone(),
         raw_opac_inner.clone(),
+        mesh_rgb_inner.clone(),
+        mesh_depth_inner.clone(),
+        use_mesh,
         render_mode,
         background,
         pass,
@@ -321,6 +390,9 @@ pub async fn render_splats_with_pass(
                 project_uniforms: output.project_uniforms,
                 tile_offsets: output.aux.tile_offsets.clone(),
                 compact_gid_from_isect: output.compact_gid_from_isect,
+                mesh_rgb: mesh_rgb_inner,
+                mesh_depth: mesh_depth_inner,
+                use_mesh,
                 render_mode,
                 pass,
                 global_from_compact_gid: output.global_from_compact_gid,
@@ -351,6 +423,9 @@ impl SplatBwdOps for Fusion<MainBackendBase> {
         projected_splats: FloatTensor<Self>,
         compact_gid_from_isect: IntTensor<Self>,
         tile_offsets: IntTensor<Self>,
+        mesh_rgb: FloatTensor<Self>,
+        mesh_depth: FloatTensor<Self>,
+        use_mesh: bool,
         background: Vec3,
         img_size: glam::UVec2,
         v_output: FloatTensor<Self>,
@@ -362,6 +437,7 @@ impl SplatBwdOps for Fusion<MainBackendBase> {
             background: Vec3,
             img_size: glam::UVec2,
             smooth_cutoff: bool,
+            use_mesh: bool,
         }
 
         impl Operation<FusionCubeRuntime<WgpuRuntime>> for CustomOp {
@@ -377,6 +453,8 @@ impl SplatBwdOps for Fusion<MainBackendBase> {
                     projected_splats,
                     compact_gid_from_isect,
                     tile_offsets,
+                    mesh_rgb,
+                    mesh_depth,
                 ] = inputs;
 
                 let [v_combined] = outputs;
@@ -386,6 +464,9 @@ impl SplatBwdOps for Fusion<MainBackendBase> {
                     h.get_float_tensor::<MainBackendBase>(projected_splats),
                     h.get_int_tensor::<MainBackendBase>(compact_gid_from_isect),
                     h.get_int_tensor::<MainBackendBase>(tile_offsets),
+                    h.get_float_tensor::<MainBackendBase>(mesh_rgb),
+                    h.get_float_tensor::<MainBackendBase>(mesh_depth),
+                    self.use_mesh,
                     self.background,
                     self.img_size,
                     h.get_float_tensor::<MainBackendBase>(v_output),
@@ -408,12 +489,14 @@ impl SplatBwdOps for Fusion<MainBackendBase> {
             projected_splats,
             compact_gid_from_isect,
             tile_offsets,
+            mesh_rgb,
+            mesh_depth,
         ];
 
         let outputs = {
             let v_combined_out = TensorIr::uninit(
                 client.create_empty_handle(),
-                Shape::new([num_visible, 10]),
+                Shape::new([num_visible, 11]),
                 DType::F32,
             );
             let stream = StreamId::current();
@@ -427,6 +510,7 @@ impl SplatBwdOps for Fusion<MainBackendBase> {
                 background,
                 img_size,
                 smooth_cutoff,
+                use_mesh,
             };
             client
                 .register(stream, OperationIr::Custom(desc), op)
