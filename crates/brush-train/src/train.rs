@@ -24,7 +24,7 @@ use burn::{
     optim::{GradientsParams, Optimizer, adaptor::OptimizerAdaptor, record::AdaptorRecord},
     tensor::{
         Bool, Device, Distribution, IndexingUpdateOp, Int, Tensor, TensorData, activation::sigmoid,
-        s,
+        module::avg_pool2d, s,
     },
 };
 
@@ -55,7 +55,6 @@ pub struct SplatTrainer {
     sched_mean: ExponentialLrScheduler,
     refine_record: Option<RefineRecord>,
     optim: Option<OptimizerType>,
-    ssim_enabled: bool,
     bounds: BoundingBox,
     step_count: u32,
     max_sh_degree: u32,
@@ -122,8 +121,6 @@ impl SplatTrainer {
             (config.lr_mean_end / config.lr_mean).powf(1.0 / config.total_train_iters as f64);
         let lr_mean = ExponentialLrSchedulerConfig::new(config.lr_mean, decay);
 
-        let ssim_enabled = config.ssim_weight > 0.0;
-
         // Growth is gated on the global iter. LOD phases run past
         // total_train_iters but their refines should never grow — clamp
         // here so growth_stop is never effectively past end-of-training.
@@ -138,7 +135,6 @@ impl SplatTrainer {
             sched_mean: lr_mean.init().expect("Mean lr schedule must be valid."),
             optim: None,
             refine_record: None,
-            ssim_enabled,
             bounds,
             step_count: 0,
             max_sh_degree: 0,
@@ -208,59 +204,50 @@ impl SplatTrainer {
             let visible = diff_out.visible;
             let max_radius = diff_out.max_radius;
 
-            // RGB loss is `(1 - w) * L1 + (-w) * SSIM` per pixel. Bg
-            // compositing always runs in the kernel; for synthesised opaque
-            // alpha or zero bg it's a no-op. Mask multiplies the loss-map
-            // by `gt.a`; for synthesised opaque alpha that's a no-op too.
-            // Alpha matching needs a real alpha source (synthesised
-            // a = 1 would pull predicted alpha to fully opaque); we feed
-            // `pred` with 4 channels and the kernel's `c == 3` workgroup
-            // emits `|pred.a - gt.a|` into the alpha channel.
+            // Variance of the RGB error inside each 11x11 patch.
             let masked_alpha = batch.alpha_mode == AlphaMode::Masked;
-            let (l1_w, ssim_w) = if self.ssim_enabled {
-                (1.0 - self.config.ssim_weight, -self.config.ssim_weight)
-            } else {
-                (1.0, 0.0)
-            };
             let do_alpha_match = has_alpha && !masked_alpha && self.config.match_alpha_weight > 0.0;
             // Only composite when there's a real alpha channel and a non-zero
             // bg to mix in; the kernel skips the per-pixel `(1-a)*bg` math
             // entirely when this is None.
             let composite_bg = (has_alpha && background != glam::Vec3::ZERO).then_some(background);
-            let cfg = ImageLossConfig {
-                l1_weight: l1_w,
-                ssim_weight: ssim_w,
-                composite_bg,
-                mask: masked_alpha,
-            };
-            let pred_for_loss = if do_alpha_match {
-                pred_image.clone()
-            } else {
-                pred_image.clone().slice(s![.., .., 0..3])
-            };
-            let loss_map = image_loss(pred_for_loss, gt_packed.clone(), cfg);
+            let gt_rgb: Tensor<3> =
+                Tensor::from_inner(brush_loss::unpack_gt_rgb(gt_packed.clone(), composite_bg));
+            let error = (pred_image.clone().slice(s![.., .., 0..3]) - gt_rgb.clone())
+                .permute([2, 0, 1])
+                .unsqueeze_dim(0);
+            let patch_mean = avg_pool2d(error.clone(), [11, 11], [1, 1], [0, 0], false, false);
+            let patch_mean_sq =
+                avg_pool2d(error.powi_scalar(2), [11, 11], [1, 1], [0, 0], false, false);
 
             // `loss` is only reassigned by the LPIPS path below, which is
             // compiled out on wasm — so `mut` is unused there.
             #[cfg_attr(target_family = "wasm", allow(unused_mut))]
-            let mut loss = if do_alpha_match {
-                let rgb = loss_map.clone().slice(s![.., .., 0..3]).mean();
-                let alpha = loss_map.slice(s![.., .., 3..4]).mean();
-                rgb + alpha * self.config.match_alpha_weight
-            } else {
-                loss_map.mean()
-            };
+            let mut loss = (patch_mean_sq - patch_mean.powi_scalar(2)).mean();
+
+            if do_alpha_match {
+                let alpha_map = image_loss(
+                    pred_image.clone(),
+                    gt_packed.clone(),
+                    ImageLossConfig {
+                        l1_weight: 0.0,
+                        ssim_weight: 0.0,
+                        composite_bg,
+                        mask: false,
+                    },
+                );
+                loss = loss
+                    + alpha_map.slice(s![.., .., 3..4]).mean() * self.config.match_alpha_weight;
+            }
 
             // LPIPS still needs an f32 RGB tensor for VGG. Materialising it
             // here costs ~99 MB at 4K, only when LPIPS is enabled.
             #[cfg(not(target_family = "wasm"))]
             if let Some(lpips) = &self.lpips {
-                let gt_rgb = brush_loss::unpack_gt_rgb(gt_packed.clone(), composite_bg);
-                let gt_rgb_diff: Tensor<3> = Tensor::from_inner(gt_rgb);
                 loss = loss
                     + lpips.lpips(
                         pred_image.clone().slice(s![.., .., 0..3]).unsqueeze_dim(0),
-                        gt_rgb_diff.unsqueeze_dim(0),
+                        gt_rgb.unsqueeze_dim(0),
                     ) * self.config.lpips_loss_weight;
             }
 

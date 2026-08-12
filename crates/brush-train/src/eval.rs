@@ -7,13 +7,14 @@ use brush_loss::{ImageLossConfig, image_loss_eval};
 use brush_render::camera::Camera;
 use brush_render::gaussian_splats::{MeshSupport, Splats, render_splats_with_mesh};
 use brush_render::{AlphaMode, RenderAux, TextureMode};
-use burn::tensor::{Device, Int, Tensor, s};
+use burn::tensor::{Device, Int, Tensor, module::avg_pool2d, s};
 use glam::Vec3;
 use image::DynamicImage;
 
 pub struct EvalSample {
     pub gt_img: DynamicImage,
     pub rendered: Tensor<3>,
+    pub loss_map: Tensor<2>,
     pub psnr: Tensor<1>,
     pub ssim: Tensor<1>,
     pub render_aux: RenderAux,
@@ -58,6 +59,15 @@ pub async fn eval_stats_with_mesh(
 
     // Simulate an 8-bit roundtrip for fair comparison.
     let render_rgb = (render_rgb * 255.0).round() / 255.0;
+    let gt_rgb = brush_loss::unpack_gt_rgb(gt_packed.clone(), None);
+    let error = (render_rgb.clone() - gt_rgb)
+        .permute([2, 0, 1])
+        .unsqueeze_dim(0);
+    let patch_mean = avg_pool2d(error.clone(), [11, 11], [1, 1], [0, 0], false, false);
+    let patch_mean_sq = avg_pool2d(error.powi_scalar(2), [11, 11], [1, 1], [0, 0], false, false);
+    let loss_map = (patch_mean_sq - patch_mean.powi_scalar(2))
+        .mean_dim(1)
+        .reshape([res.y as usize - 10, res.x as usize - 10]);
 
     let cfg = |l1, ssim| ImageLossConfig {
         l1_weight: l1,
@@ -77,6 +87,7 @@ pub async fn eval_stats_with_mesh(
         psnr,
         ssim,
         rendered: render_rgb,
+        loss_map,
         render_aux,
     })
 }
@@ -102,8 +113,8 @@ impl EvalSample {
         path: &Path,
         splat_count: Option<u32>,
     ) -> anyhow::Result<()> {
-        use image::Rgb32FImage;
-        log::info!("Saving eval image to disk.");
+        use image::{GrayImage, Rgb32FImage};
+        log::info!("Saving eval visualizations to disk.");
         let img = self.rendered.clone();
         let [h, w, _] = [img.dims()[0], img.dims()[1], img.dims()[2]];
         let data = img.clone().into_data_async().await?.into_vec::<f32>()?;
@@ -116,8 +127,40 @@ impl EvalSample {
         }
         let parent = path.parent().expect("Eval must have a filename");
         tokio::fs::create_dir_all(parent).await?;
-        log::info!("Saving eval view to {path:?}");
-        img.save(path)?;
+        let stem = path.file_stem().expect("Eval must have a file stem");
+        let output = |kind| parent.join(format!("{}.{}.png", stem.to_string_lossy(), kind));
+
+        self.gt_img.to_rgb8().save(output("gt"))?;
+        img.save(output("hybrid"))?;
+
+        let loss = self.loss_map.clone().clamp_min(0.0).sqrt();
+        let [loss_h, loss_w] = loss.dims();
+        let loss = loss.into_data_async().await?.into_vec::<f32>()?;
+        let mut sorted = loss.clone();
+        let p99_index = sorted.len() * 99 / 100;
+        let p99 = sorted
+            .select_nth_unstable_by(p99_index, f32::total_cmp)
+            .1
+            .max(1e-8);
+        let loss_normalized = loss
+            .iter()
+            .map(|value| (value / p99).clamp(0.0, 1.0) * 255.0)
+            .map(|value| value.round() as u8)
+            .collect();
+        let loss = loss
+            .into_iter()
+            .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect();
+        let loss = GrayImage::from_raw(loss_w as u32, loss_h as u32, loss)
+            .expect("Failed to create loss-map image");
+        let mut aligned_loss = GrayImage::new(w as u32, h as u32);
+        image::imageops::replace(&mut aligned_loss, &loss, 5, 5);
+        aligned_loss.save(output("loss"))?;
+        let loss_normalized = GrayImage::from_raw(loss_w as u32, loss_h as u32, loss_normalized)
+            .expect("Failed to create normalized loss-map image");
+        let mut aligned_loss = GrayImage::new(w as u32, h as u32);
+        image::imageops::replace(&mut aligned_loss, &loss_normalized, 5, 5);
+        aligned_loss.save(output("loss_normalized"))?;
         Ok(())
     }
 }

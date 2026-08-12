@@ -459,9 +459,7 @@ async fn run_eval(
             let path = path
                 .join(format!("eval_{iter}"))
                 .join(format!("{img_name}.png"));
-            sample
-                .save_to_disk_with_splat_count(&path, splats.num_splats())
-                .await?;
+            sample.save_to_disk(&path).await?;
         }
 
         #[cfg(target_family = "wasm")]
