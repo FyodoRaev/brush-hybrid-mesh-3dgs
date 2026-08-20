@@ -21,6 +21,7 @@ burn-wgpu.workspace = true
 
 anyhow.workspace = true
 async-fn-stream.workspace = true
+image.workspace = true
 
 clap.workspace = true
 rand.workspace = true
@@ -34,7 +35,7 @@ serde_json.workspace = true
 
 wgpu.workspace = true
 
-tokio = { workspace = true, features = ["io-util", "rt"] }
+tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
 tokio-stream.workspace = true
 brush-async.path = "../brush-async"
 

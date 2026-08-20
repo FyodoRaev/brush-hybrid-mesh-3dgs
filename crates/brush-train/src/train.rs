@@ -32,6 +32,54 @@ use burn_cubecl::cubecl::Runtime;
 use hashbrown::{HashMap, HashSet};
 use tracing::{Instrument, trace_span};
 
+// -------------- training-forward PNG visualisation --------------
+#[cfg(not(target_family = "wasm"))]
+async fn save_rgb_png(path: &std::path::Path, tensor: Tensor<3>) {
+    let [h, w, _] = tensor.dims();
+    let data = tensor
+        .into_data_async()
+        .await
+        .unwrap()
+        .into_vec::<f32>()
+        .unwrap();
+    let image: image::DynamicImage = image::Rgb32FImage::from_raw(w as u32, h as u32, data)
+        .unwrap()
+        .into();
+    image.into_rgb8().save(path).unwrap();
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn save_gray_png(path: &std::path::Path, tensor: Tensor<2>) {
+    let [h, w] = tensor.dims();
+    let data = tensor
+        .into_data_async()
+        .await
+        .unwrap()
+        .into_vec::<f32>()
+        .unwrap();
+    let max = data
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(0.0f32, f32::max)
+        .max(1e-8);
+    let pixels = data
+        .into_iter()
+        .map(|v| {
+            if v.is_finite() {
+                ((v / max).clamp(0.0, 1.0) * 255.0) as u8
+            } else {
+                0
+            }
+        })
+        .collect();
+    image::GrayImage::from_raw(w as u32, h as u32, pixels)
+        .unwrap()
+        .save(path)
+        .unwrap();
+}
+// -------------- end training-forward PNG visualisation --------------
+
 pub const BOUND_PERCENTILE: f32 = 0.8;
 
 const MIN_OPACITY: f32 = 1.0 / 255.0;
@@ -159,6 +207,17 @@ impl SplatTrainer {
         }
         self.step_count += 1;
 
+        // -------------- training-forward PNG visualisation --------------
+        #[cfg(not(target_family = "wasm"))]
+        let save_viz = self.step_count % 2000 == 0;
+        #[cfg(not(target_family = "wasm"))]
+        let viz_dir = std::path::PathBuf::from("output/train_forward_viz");
+        #[cfg(not(target_family = "wasm"))]
+        if save_viz {
+            tokio::fs::create_dir_all(&viz_dir).await.unwrap();
+        }
+        // -------------- end training-forward PNG visualisation --------------
+
         let [img_h, img_w] = batch.img_size();
         let camera = batch.camera;
 
@@ -175,6 +234,27 @@ impl SplatTrainer {
             Tensor::from_data(batch.img_packed, &device.clone().inner());
         let mesh_rgb: Tensor<3> = Tensor::from_data(batch.mesh_rgb, &device.clone().inner());
         let mesh_depth: Tensor<2> = Tensor::from_data(batch.mesh_depth, &device.clone().inner());
+
+        // --------------
+        // here we need to visualise those Tensors
+        // --------------
+
+        // -------------- training-forward PNG visualisation --------------
+        #[cfg(not(target_family = "wasm"))]
+        if save_viz {
+            save_rgb_png(
+                &viz_dir.join(format!("{:05}_mesh_rgb.png", self.step_count)),
+                mesh_rgb.clone(),
+            )
+            .await;
+            save_gray_png(
+                &viz_dir.join(format!("{:05}_mesh_depth.png", self.step_count)),
+                mesh_depth.clone(),
+            )
+            .await;
+        }
+        // -------------- end training-forward PNG visualisation --------------
+
         let img_size = glam::uvec2(img_w as u32, img_h as u32);
         let base = &self.config.background_color;
         let base_bg = glam::Vec3::new(base[0], base[1], base[2]);
@@ -200,6 +280,23 @@ impl SplatTrainer {
             .await;
 
             let pred_image = diff_out.img;
+
+            // --------------
+            // pred_image is also need to be visualised
+            // --------------
+
+            // -------------- training-forward PNG visualisation --------------
+            #[cfg(not(target_family = "wasm"))]
+            if save_viz {
+                let image = pred_image.clone().slice(s![.., .., 0..3]).inner();
+                save_rgb_png(
+                    &viz_dir.join(format!("{:05}_pred_image.png", self.step_count)),
+                    image,
+                )
+                .await;
+            }
+            // -------------- end training-forward PNG visualisation --------------
+
             let refine_weight_holder = diff_out.refine_weight_holder;
             let visible = diff_out.visible;
             let max_radius = diff_out.max_radius;
@@ -213,6 +310,23 @@ impl SplatTrainer {
             let composite_bg = (has_alpha && background != glam::Vec3::ZERO).then_some(background);
             let gt_rgb: Tensor<3> =
                 Tensor::from_inner(brush_loss::unpack_gt_rgb(gt_packed.clone(), composite_bg));
+
+            // --------------
+            // i dont know if I need to visualise this gt_rgb tensor or the previous one
+            // --------------
+
+            // -------------- training-forward PNG visualisation --------------
+            #[cfg(not(target_family = "wasm"))]
+            if save_viz {
+                let image = gt_rgb.clone().inner();
+                save_rgb_png(
+                    &viz_dir.join(format!("{:05}_gt_rgb.png", self.step_count)),
+                    image,
+                )
+                .await;
+            }
+            // -------------- end training-forward PNG visualisation --------------
+
             let error = (pred_image.clone().slice(s![.., .., 0..3]) - gt_rgb.clone())
                 .permute([2, 0, 1])
                 .unsqueeze_dim(0);
@@ -223,7 +337,8 @@ impl SplatTrainer {
             // `loss` is only reassigned by the LPIPS path below, which is
             // compiled out on wasm — so `mut` is unused there.
             #[cfg_attr(target_family = "wasm", allow(unused_mut))]
-            let mut loss = (patch_mean_sq - patch_mean.powi_scalar(2)).mean();
+            let loss_map = patch_mean_sq - patch_mean.powi_scalar(2);
+            let mut loss = loss_map.clone().mean();
 
             if do_alpha_match {
                 let alpha_map = image_loss(
@@ -242,18 +357,46 @@ impl SplatTrainer {
 
             // LPIPS still needs an f32 RGB tensor for VGG. Materialising it
             // here costs ~99 MB at 4K, only when LPIPS is enabled.
-            #[cfg(not(target_family = "wasm"))]
-            if let Some(lpips) = &self.lpips {
-                loss = loss
-                    + lpips.lpips(
-                        pred_image.clone().slice(s![.., .., 0..3]).unsqueeze_dim(0),
-                        gt_rgb.unsqueeze_dim(0),
-                    ) * self.config.lpips_loss_weight;
-            }
+
+            // --------------
+            // I commented lpips cause I anyway do not use it right now
+            // I hope it will not break anything cause I dont know what this #[] stands for
+            // --------------
+
+            // #[cfg(not(target_family = "wasm"))]
+            // if let Some(lpips) = &self.lpips {
+            //     loss = loss
+            //         + lpips.lpips(
+            //             pred_image.clone().slice(s![.., .., 0..3]).unsqueeze_dim(0),
+            //             gt_rgb.unsqueeze_dim(0),
+            //         ) * self.config.lpips_loss_weight;
+            // }
 
             // Strip the autodiff graph off the loss so consumers can read the
             // scalar later without keeping the backward pass alive.
             let loss_inner = loss.clone().inner();
+
+            // --------------
+            // i guess loss must be visualised here, its the final version that gives gradients
+            // --------------
+
+            // -------------- training-forward PNG visualisation --------------
+            #[cfg(not(target_family = "wasm"))]
+            if save_viz {
+                let image = loss_map
+                    .mean_dim(1)
+                    .reshape([img_h - 10, img_w - 10])
+                    .clamp_min(0.0)
+                    .sqrt();
+                let image = image.inner();
+                save_gray_png(
+                    &viz_dir.join(format!("{:05}_loss.png", self.step_count)),
+                    image,
+                )
+                .await;
+            }
+            // -------------- end training-forward PNG visualisation --------------
+
             let mut grads = splats.bwd_validate(loss).await;
 
             trace_span!("Housekeeping").in_scope(|| {

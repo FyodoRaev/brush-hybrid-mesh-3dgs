@@ -1,7 +1,10 @@
-use brush_dataset::scene::{sample_to_packed_data, view_to_sample_image};
+use brush_dataset::{
+    mesh_support::load_mesh_support,
+    scene::{sample_to_packed_data, view_to_sample_image},
+};
 use brush_loss::{ImageLossConfig, image_loss};
-use brush_render::gaussian_splats::Splats;
-use brush_render_bwd::render_splats;
+use brush_render::gaussian_splats::{MeshSupport, Splats};
+use brush_render_bwd::render_splats_with_mesh;
 use burn::{
     prelude::Module,
     tensor::{Device, Int, Tensor, TensorData, s},
@@ -98,7 +101,23 @@ pub async fn compute_pup_scores(
         let mut splats: Splats = splats.clone().train();
         splats.transforms = splats.transforms.map(|t: Tensor<2>| t.require_grad());
 
-        let diff_out = render_splats(splats.clone(), &view.camera, img_size, Vec3::ZERO).await;
+        let (mesh_rgb, mesh_depth) = load_mesh_support(
+            &view.image,
+            (img_size.x, img_size.y),
+        )
+        .await
+        .expect("Failed to load mesh support for PUP scoring");
+        let diff_out = render_splats_with_mesh(
+            splats.clone(),
+            &view.camera,
+            img_size,
+            Vec3::ZERO,
+            MeshSupport {
+                rgb: Tensor::from_data(mesh_rgb, device),
+                depth: Tensor::from_data(mesh_depth, device),
+            },
+        )
+        .await;
         let pred_rgb = diff_out.img.slice(s![.., .., 0..3]);
 
         let gt_packed: Tensor<2, Int> = Tensor::from_data(gt_data, device);

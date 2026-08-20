@@ -519,6 +519,7 @@ dependencies = [
  "burn-wgpu",
  "clap",
  "glam",
+ "image",
  "log",
  "rand 0.10.1",
  "serde",
